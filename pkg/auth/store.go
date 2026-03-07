@@ -1,0 +1,248 @@
+package auth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"sync"
+	"time"
+
+	"github.com/tokmz/qi/pkg/cache"
+)
+
+// key 格式约定（前缀隔离，避免与其他业务 key 冲突）：
+//
+//	auth:session:{enc(userID)}:{enc(platform)}:{enc(deviceID)}   → DeviceSession（JSON）
+//	auth:device_list:{enc(userID)}:{enc(platform)}               → []string（deviceID 列表，JSON）
+//	auth:refresh_ref:{hash}                                      → RefreshRef（JSON）
+//
+// N-H1 修复：userID、platform 与 deviceID 经 url.PathEscape 转义后再拼接，
+// 防止字段值中含 `:` 导致 key 解析歧义和会话键冲突。
+
+const (
+	keyPrefixSession    = "auth:session:"
+	keyPrefixDeviceList = "auth:device_list:"
+	keyPrefixRefreshRef = "auth:refresh_ref:"
+)
+
+type cacheStore struct {
+	c  cache.Cache
+	mu sync.RWMutex
+}
+
+func newCacheStore(c cache.Cache) Store {
+	return &cacheStore{c: c}
+}
+
+// ─── key helpers ───────────────────────────────────────────────────────────
+
+// enc 对字段值做 URL path 转义，`:` → `%3A`，保证拼接后无歧义。
+func enc(s string) string {
+	return url.PathEscape(s)
+}
+
+func sessionKey(userID string, platform Platform, deviceID string) string {
+	return fmt.Sprintf("%s%s:%s:%s", keyPrefixSession, enc(userID), enc(string(platform)), enc(deviceID))
+}
+
+func deviceListKey(userID string, platform Platform) string {
+	return fmt.Sprintf("%s%s:%s", keyPrefixDeviceList, enc(userID), enc(string(platform)))
+}
+
+func refreshRefKey(hash string) string {
+	return keyPrefixRefreshRef + hash
+}
+
+// ─── Store 实现 ────────────────────────────────────────────────────────────
+
+// SaveSession 保存会话，若超出 MaxDevices 限制则踢出最旧的设备并返回被踢出的会话列表。
+//
+// N-L3 修复：踢旧设备时只删除会话 key，不调用完整的 DeleteSession，
+// 避免每踢一个设备就触发额外的 loadDeviceList + saveDeviceList，产生写放大。
+// device_list 的更新统一由 SaveSession 自身在步骤 4-5 完成。
+func (s *cacheStore) SaveSession(ctx context.Context, session DeviceSession, policy SessionPolicy) ([]DeviceSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var kicked []DeviceSession
+
+	// 1. 读取当前设备列表。
+	devices, err := s.loadDeviceList(ctx, session.UserID, session.Platform)
+	if err != nil {
+		return nil, err
+	}
+
+	// 2. 若已存在此 deviceID，先从列表移除（后续重新追加保持最新顺序）。
+	devices = removeDevice(devices, session.DeviceID)
+
+	// 3. 超出限制时踢出最旧的设备（列表头部 = 最旧）。
+	if policy.MaxDevices > 0 && len(devices) >= policy.MaxDevices {
+		excess := len(devices) - policy.MaxDevices + 1
+		for i := 0; i < excess; i++ {
+			old := devices[i]
+			sess, getErr := s.getSessionNoLock(ctx, session.UserID, session.Platform, old)
+			if getErr == nil {
+				kicked = append(kicked, sess)
+			}
+			// N-L3 修复：只删会话 key，不调用 DeleteSession（device_list 统一在本函数更新）。
+			_ = s.c.Delete(ctx, sessionKey(session.UserID, session.Platform, old))
+		}
+		devices = devices[excess:]
+	}
+
+	// 4. 追加当前设备到列表尾部。
+	devices = append(devices, session.DeviceID)
+
+	// 5. 持久化设备列表，TTL = RefreshTTL + 1h 缓冲。
+	listTTL := policy.RefreshTTL + time.Hour
+	if err := s.saveDeviceList(ctx, session.UserID, session.Platform, devices, listTTL); err != nil {
+		return nil, err
+	}
+
+	// 6. 持久化会话实体。
+	data, err := json.Marshal(session)
+	if err != nil {
+		return nil, fmt.Errorf("auth.SaveSession marshal: %w", err)
+	}
+	if err := s.c.Set(ctx, sessionKey(session.UserID, session.Platform, session.DeviceID), data, policy.RefreshTTL); err != nil {
+		return nil, fmt.Errorf("auth.SaveSession set: %w", err)
+	}
+
+	return kicked, nil
+}
+
+// GetSession 读取单个会话，key 不存在时返回 ErrTokenNotFound。
+func (s *cacheStore) GetSession(ctx context.Context, userID string, platform Platform, deviceID string) (DeviceSession, error) {
+	return s.getSessionNoLock(ctx, userID, platform, deviceID)
+}
+
+// getSessionNoLock 不加锁读取单个会话，供已持有锁的调用方使用。
+func (s *cacheStore) getSessionNoLock(ctx context.Context, userID string, platform Platform, deviceID string) (DeviceSession, error) {
+	var raw []byte
+	if err := s.c.Get(ctx, sessionKey(userID, platform, deviceID), &raw); err != nil {
+		if errors.Is(err, cache.ErrCacheNotFound) {
+			return DeviceSession{}, ErrTokenNotFound
+		}
+		return DeviceSession{}, fmt.Errorf("auth.GetSession: %w", err)
+	}
+	var sess DeviceSession
+	if err := json.Unmarshal(raw, &sess); err != nil {
+		return DeviceSession{}, fmt.Errorf("auth.GetSession unmarshal: %w", err)
+	}
+	return sess, nil
+}
+
+// ListSessions 返回某用户在指定平台上所有活跃会话。
+func (s *cacheStore) ListSessions(ctx context.Context, userID string, platform Platform) ([]DeviceSession, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	devices, err := s.loadDeviceList(ctx, userID, platform)
+	if err != nil {
+		return nil, err
+	}
+	sessions := make([]DeviceSession, 0, len(devices))
+	for _, did := range devices {
+		sess, err := s.getSessionNoLock(ctx, userID, platform, did)
+		if err != nil {
+			continue // 会话已过期，跳过。
+		}
+		sessions = append(sessions, sess)
+	}
+	return sessions, nil
+}
+
+// DeleteSession 删除单个会话并从设备列表中移除。
+func (s *cacheStore) DeleteSession(ctx context.Context, userID string, platform Platform, deviceID string, policy SessionPolicy) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// 删除会话 key。
+	if err := s.c.Delete(ctx, sessionKey(userID, platform, deviceID)); err != nil {
+		// M-1 修复：key 已自然过期时 Delete 返回 ErrCacheNotFound，视为成功。
+		if !errors.Is(err, cache.ErrCacheNotFound) {
+			return fmt.Errorf("auth.DeleteSession: %w", err)
+		}
+	}
+	// 从设备列表移除。
+	devices, err := s.loadDeviceList(ctx, userID, platform)
+	if err != nil {
+		return err
+	}
+	devices = removeDevice(devices, deviceID)
+	if len(devices) == 0 {
+		_ = s.c.Delete(ctx, deviceListKey(userID, platform))
+		return nil
+	}
+	listTTL := policy.RefreshTTL + time.Hour
+	return s.saveDeviceList(ctx, userID, platform, devices, listTTL)
+}
+
+// SetRefreshRef 建立 refreshHash → RefreshRef 索引。
+func (s *cacheStore) SetRefreshRef(ctx context.Context, refreshHash string, ref RefreshRef, ttl time.Duration) error {
+	data, err := json.Marshal(ref)
+	if err != nil {
+		return fmt.Errorf("auth.SetRefreshRef marshal: %w", err)
+	}
+	return s.c.Set(ctx, refreshRefKey(refreshHash), data, ttl)
+}
+
+// GetRefreshRef 查询 refreshHash 对应的 RefreshRef。
+func (s *cacheStore) GetRefreshRef(ctx context.Context, refreshHash string) (RefreshRef, error) {
+	var raw []byte
+	if err := s.c.Get(ctx, refreshRefKey(refreshHash), &raw); err != nil {
+		if errors.Is(err, cache.ErrCacheNotFound) {
+			return RefreshRef{}, ErrTokenNotFound
+		}
+		return RefreshRef{}, fmt.Errorf("auth.GetRefreshRef: %w", err)
+	}
+	var ref RefreshRef
+	if err := json.Unmarshal(raw, &ref); err != nil {
+		return RefreshRef{}, fmt.Errorf("auth.GetRefreshRef unmarshal: %w", err)
+	}
+	return ref, nil
+}
+
+// DeleteRefreshRef 删除 refreshHash 索引（消费即删，防重放）。
+func (s *cacheStore) DeleteRefreshRef(ctx context.Context, refreshHash string) error {
+	return s.c.Delete(ctx, refreshRefKey(refreshHash))
+}
+
+// ─── 内部辅助 ──────────────────────────────────────────────────────────────
+
+func (s *cacheStore) loadDeviceList(ctx context.Context, userID string, platform Platform) ([]string, error) {
+	var raw []byte
+	err := s.c.Get(ctx, deviceListKey(userID, platform), &raw)
+	if err != nil {
+		if errors.Is(err, cache.ErrCacheNotFound) {
+			return []string{}, nil
+		}
+		return nil, fmt.Errorf("auth.loadDeviceList: %w", err)
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("auth.loadDeviceList unmarshal: %w", err)
+	}
+	return list, nil
+}
+
+func (s *cacheStore) saveDeviceList(ctx context.Context, userID string, platform Platform, devices []string, ttl time.Duration) error {
+	data, err := json.Marshal(devices)
+	if err != nil {
+		return fmt.Errorf("auth.saveDeviceList marshal: %w", err)
+	}
+	return s.c.Set(ctx, deviceListKey(userID, platform), data, ttl)
+}
+
+// removeDevice 从设备列表中移除指定 deviceID，分配独立底层数组。
+func removeDevice(devices []string, deviceID string) []string {
+	result := make([]string, 0, len(devices))
+	for _, d := range devices {
+		if d != deviceID {
+			result = append(result, d)
+		}
+	}
+	return result
+}
