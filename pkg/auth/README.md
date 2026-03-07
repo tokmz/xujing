@@ -6,9 +6,9 @@
 
 - **双 Token 机制**：Access Token（短期 JWT）+ Refresh Token（不透明随机串），支持 Refresh Token Rotation
 - **多平台隔离**：每个平台（`web` / `mobile` / `desktop` / 自定义）独立配置策略
-- **多设备限制**：可按平台设置最大在线设备数，超限时自动踢出最旧设备
+- **多设备限制**：可按平台设置最大在线设备数，超限时自动踢出最旧设备（被踢设备的 Access Token 立即失效）
 - **双重吊销**：支持 JTI 黑名单（Access Token 级）和会话级吊销（Refresh Token 级）
-- **并发安全**：`sync.RWMutex` 保护策略读写，`sync.Map` 软锁防止同一 Refresh Token 并发旋转
+- **并发安全**：`sync.RWMutex` 保护策略读写，`sync.Map` 软锁处理单进程竞争；多实例下额外使用共享缓存租约锁与会话 hash 校验降低并发刷新风险
 - **运行时热更新**：无需重启即可通过 `SetPolicy` / `SetPolicies` 更新平台策略
 - **全局单例**：通过 `SetGlobal` / `MustGlobal` 管理进程级单例，适配依赖注入场景
 
@@ -280,10 +280,10 @@ auth:revoke:session:{enc(userID)}:{enc(platform)}:{enc(did)} → "1"（会话级
 ## 安全注意事项
 
 1. **SigningKey 管理**：密钥以 `[]byte` 存储，避免 `string` 不可归零的问题；生产环境应从密钥管理服务（KMS / Vault）注入，不要硬编码
-2. **Refresh Token Rotation**：每次 `Refresh` 调用后，旧 Refresh Token 即失效；客户端须原子替换存储的 token
-3. **单进程软锁**：`sync.Map` 的并发去重仅在单进程内有效；多实例部署时，防止双消费的最终保障是 cache 层"RefreshRef 消费即删"语义
+2. **Refresh Token Rotation**：每次 `Refresh` 调用后，旧 Refresh Token 即失效；会话层校验 hash 一致性，防止旧 token 重放
+3. **多实例刷新保护**：`sync.Map` 仅覆盖单进程；多实例部署时，额外使用共享缓存租约锁与会话 hash 校验。当前实现优先保证安全性，但仍不是严格分布式锁
 4. **多因子吊销**：`Revoke` 同时写入 JTI 黑名单和会话级吊销标记，即使 Access Token 未过期也会被 `VerifyAccessToken` 拦截
-5. **设备踢出**：超出 `MaxDevices` 限制时，`Issue` 返回被踢出的会话列表，调用方可据此通知被踢用户
+5. **设备踢出**：超出 `MaxDevices` 限制时，被踢设备会立即写入吊销标记，其 Access Token 和 Refresh Token 均立即失效
 
 ---
 

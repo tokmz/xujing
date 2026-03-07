@@ -1,0 +1,6 @@
+# p, sub, obj, act
+p, role:super_admin, /api/v1/*, *
+
+# g, user, role
+# 示例：将 user:1 绑定到超级管理员角色
+g, user:1, role:super_admin

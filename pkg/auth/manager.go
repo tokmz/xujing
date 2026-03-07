@@ -24,6 +24,10 @@ const (
 	maxUserIDLen = 128
 )
 
+const keyPrefixRefreshLock = "auth:refresh_lock:"
+
+var refreshLockTTL = 30 * time.Second
+
 // ─── 策略管理 ──────────────────────────────────────────────────────────────
 
 // SetPolicy 运行时热更新单个平台策略，无需重启服务。
@@ -173,7 +177,7 @@ func (m *manager) Issue(ctx context.Context, params IssueParams) (TokenPair, err
 		return TokenPair{}, err
 	}
 
-	// H-2 修复：先写 Session，再写 RefreshRef；SetRefreshRef 失败时补偿删除 Session。
+	// H-2 修复：先写 RefreshRef，再写 Session；SaveSession 失败时补偿删除 RefreshRef。
 	session := DeviceSession{
 		RefreshTokenHash: refreshHash,
 		UserID:           params.UserID,
@@ -184,10 +188,8 @@ func (m *manager) Issue(ctx context.Context, params IssueParams) (TokenPair, err
 		LastRefreshAt:    now,
 		UserAgent:        params.UserAgent,
 		LastJTI:          jti,
+		LastAccessExpiry: now.Add(sp.TokenTTL),
 		Roles:            params.Roles,
-	}
-	if _, err := m.store.SaveSession(ctx, session, sp); err != nil {
-		return TokenPair{}, fmt.Errorf("auth.Issue SaveSession: %w", err)
 	}
 
 	ref := RefreshRef{
@@ -195,11 +197,26 @@ func (m *manager) Issue(ctx context.Context, params IssueParams) (TokenPair, err
 		Platform: params.Platform,
 		DeviceID: deviceID,
 	}
+
 	if err := m.store.SetRefreshRef(ctx, refreshHash, ref, sp.RefreshTTL); err != nil {
-		if delErr := m.store.DeleteSession(ctx, params.UserID, params.Platform, deviceID, sp); delErr != nil {
-			return TokenPair{}, fmt.Errorf("auth.Issue SetRefreshRef: %w; compensate DeleteSession: %v", err, delErr)
-		}
 		return TokenPair{}, fmt.Errorf("auth.Issue SetRefreshRef: %w", err)
+	}
+
+	// KICK-1 修复：SaveSession 返回被踢设备列表，对其写入吊销标记确保 AccessToken 立即失效。
+	kicked, err := m.store.SaveSession(ctx, session, sp)
+	if err != nil {
+		if delErr := m.store.DeleteRefreshRef(ctx, refreshHash); delErr != nil {
+			return TokenPair{}, fmt.Errorf("auth.Issue SaveSession: %w; compensate DeleteRefreshRef: %v", err, delErr)
+		}
+		return TokenPair{}, fmt.Errorf("auth.Issue SaveSession: %w", err)
+	}
+
+	for _, k := range kicked {
+		ttl := m.accessTokenTTL(now, k.LastAccessExpiry, sp.TokenTTL)
+		_ = m.rev.RevokeSession(ctx, k.UserID, k.Platform, k.DeviceID, ttl)
+		if k.RefreshTokenHash != "" {
+			_ = m.store.DeleteRefreshRef(ctx, k.RefreshTokenHash)
+		}
 	}
 
 	return TokenPair{
@@ -279,6 +296,15 @@ func (m *manager) Refresh(ctx context.Context, refreshToken string) (TokenPair, 
 	}
 	defer m.refreshMu.Delete(hash)
 
+	releaseRefreshLock, err := m.acquireRefreshLock(ctx, hash)
+	if err != nil {
+		if errors.Is(err, ErrTokenNotFound) {
+			return TokenPair{}, ErrTokenNotFound
+		}
+		return TokenPair{}, fmt.Errorf("auth.Refresh acquireRefreshLock: %w", err)
+	}
+	defer releaseRefreshLock()
+
 	ref, err := m.store.GetRefreshRef(ctx, hash)
 	if err != nil {
 		if errors.Is(err, ErrTokenNotFound) {
@@ -307,6 +333,11 @@ func (m *manager) Refresh(ctx context.Context, refreshToken string) (TokenPair, 
 	sess, err := m.store.GetSession(ctx, ref.UserID, ref.Platform, ref.DeviceID)
 	if err != nil {
 		return TokenPair{}, fmt.Errorf("auth.Refresh GetSession: %w", err)
+	}
+
+	// ROT-1 修复：校验提交的 token hash 是否与会话中存储的一致，防止旧 token 重放。
+	if sess.RefreshTokenHash != hash {
+		return TokenPair{}, ErrTokenNotFound
 	}
 
 	now := time.Now().UTC()
@@ -350,22 +381,35 @@ func (m *manager) Refresh(ctx context.Context, refreshToken string) (TokenPair, 
 	}
 
 	// H-1 步骤二：更新会话元数据。
+	oldHash := sess.RefreshTokenHash
+	oldLastRefreshAt := sess.LastRefreshAt
+	oldLastJTI := sess.LastJTI
+	oldAccessExpiry := sess.LastAccessExpiry
 	sess.RefreshTokenHash = newHash
 	sess.LastRefreshAt = now
 	sess.LastJTI = jti
+	sess.LastAccessExpiry = now.Add(sp.TokenTTL)
 	if _, err := m.store.SaveSession(ctx, sess, sp); err != nil {
 		// M-2 修复：补偿删除 newHash，与 Issue 路径保持对称。
-		if delErr := m.store.DeleteRefreshRef(ctx, newHash); delErr != nil {
-			return TokenPair{}, fmt.Errorf("auth.Refresh SaveSession: %w; compensate DeleteRefreshRef: %v", err, delErr)
-		}
+		_ = m.store.DeleteRefreshRef(ctx, newHash)
 		return TokenPair{}, fmt.Errorf("auth.Refresh SaveSession: %w", err)
 	}
 
-	// H-1 步骤三：尽力删除旧 RefreshRef。
-	// 新 token 已下发且新会话已持久化，此步骤失败不应中断已成功的旋转：
-	// 返回 error 会导致客户端以为刷新失败，但新旧 RefreshRef 同时存在（防重放失效）。
-	// 旧 RefreshRef 有 TTL 会自然过期，短暂并存危害远小于事务回滚。
-	_ = m.store.DeleteRefreshRef(ctx, hash)
+	// H-1 步骤三：删除旧 RefreshRef。
+	// ROT-2 修复：DeleteRefreshRef 失败时返回错误，防止旧 token 残留导致重放攻击。
+	// 虽然 ROT-1 已在会话层校验 hash，但旧 ref 残留仍可能被利用（如会话被篡改）。
+	if err := m.store.DeleteRefreshRef(ctx, oldHash); err != nil {
+		sess.RefreshTokenHash = oldHash
+		sess.LastRefreshAt = oldLastRefreshAt
+		sess.LastJTI = oldLastJTI
+		sess.LastAccessExpiry = oldAccessExpiry
+		if _, rollbackErr := m.store.SaveSession(ctx, sess, sp); rollbackErr != nil {
+			_ = m.store.DeleteRefreshRef(ctx, newHash)
+			return TokenPair{}, fmt.Errorf("auth.Refresh DeleteRefreshRef: %w; rollback SaveSession: %v", err, rollbackErr)
+		}
+		_ = m.store.DeleteRefreshRef(ctx, newHash)
+		return TokenPair{}, fmt.Errorf("auth.Refresh DeleteRefreshRef: %w", err)
+	}
 
 	return TokenPair{
 		AccessToken:   accessToken,
@@ -397,8 +441,10 @@ func (m *manager) Revoke(ctx context.Context, req RevokeRequest) error {
 			return err
 		}
 
+		revokeTTL := sp.TokenTTL
 		sess, getErr := m.store.GetSession(ctx, req.UserID, req.Platform, req.DeviceID)
 		if getErr == nil && sess.RefreshTokenHash != "" {
+			revokeTTL = m.accessTokenTTL(time.Now().UTC(), sess.LastAccessExpiry, sp.TokenTTL)
 			// M-3 修复：DeleteRefreshRef 失败不中断吊销流程（会话吊销标记为主要防线），
 			// 但须接收错误——旧 RefreshRef 残留时 Refresh 接口仍会被 IsSessionRevoked 拦截。
 			_ = m.store.DeleteRefreshRef(ctx, sess.RefreshTokenHash)
@@ -410,8 +456,8 @@ func (m *manager) Revoke(ctx context.Context, req RevokeRequest) error {
 			}
 		}
 
-		// L-4 修复：吊销标记 TTL 用 TokenTTL，覆盖 Access Token 有效期即可。
-		if err := m.rev.RevokeSession(ctx, req.UserID, req.Platform, req.DeviceID, sp.TokenTTL); err != nil {
+		// L-4 修复：优先使用会话中记录的 AccessToken 剩余寿命，避免策略热更新后吊销提前失效。
+		if err := m.rev.RevokeSession(ctx, req.UserID, req.Platform, req.DeviceID, revokeTTL); err != nil {
 			return fmt.Errorf("auth.Revoke RevokeSession: %w", err)
 		}
 	}
@@ -441,4 +487,47 @@ func (m *manager) hashToken(token string) string {
 	mac := hmac.New(sha256.New, m.cfg.SigningKey)
 	mac.Write([]byte(token))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (m *manager) acquireRefreshLock(ctx context.Context, refreshHash string) (func(), error) {
+	key := keyPrefixRefreshLock + refreshHash
+	count, err := m.cfg.Cache.Incr(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("cache incr: %w", err)
+	}
+
+	if count != 1 {
+		if _, decrErr := m.cfg.Cache.Decr(ctx, key); decrErr != nil {
+			return nil, fmt.Errorf("cache decr: %w", decrErr)
+		}
+		if expireErr := m.cfg.Cache.Expire(ctx, key, refreshLockTTL); expireErr != nil && !errors.Is(expireErr, cache.ErrCacheNotFound) {
+			return nil, fmt.Errorf("cache expire after decr: %w", expireErr)
+		}
+		return nil, ErrTokenNotFound
+	}
+
+	if err := m.cfg.Cache.Expire(ctx, key, refreshLockTTL); err != nil {
+		_ = m.cfg.Cache.Delete(ctx, key)
+		return nil, fmt.Errorf("cache expire: %w", err)
+	}
+
+	// 不主动 Delete 锁：该锁没有 owner token / CAS 语义，若在 lease 过期后再手动删除，
+	// 可能误删后续请求重新获取到的新锁。这里改为仅依赖 TTL 自然释放，优先保证安全性。
+	return func() {
+		// no-op
+	}, nil
+}
+
+func (m *manager) accessTokenTTL(now time.Time, expiry time.Time, fallback time.Duration) time.Duration {
+	if !expiry.IsZero() {
+		ttl := expiry.Sub(now)
+		if ttl > 0 {
+			return ttl
+		}
+		return time.Second
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return time.Second
 }

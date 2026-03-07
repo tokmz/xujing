@@ -110,6 +110,8 @@ type DeviceSession struct {
 	UserAgent string `json:"user_agent,omitempty"`
 	// LastJTI 最近一次 Access Token 的 jti。
 	LastJTI string `json:"last_jti,omitempty"`
+	// LastAccessExpiry 最近一次 Access Token 的过期时间，用于精确计算吊销标记 TTL。
+	LastAccessExpiry time.Time `json:"last_access_expiry,omitempty"`
 	// Roles 用户角色列表，Refresh 时用于重新签发 Access Token。
 	Roles []string `json:"roles"`
 }

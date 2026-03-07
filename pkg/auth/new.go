@@ -7,15 +7,16 @@ import (
 
 // manager 是 Manager 接口的核心实现。
 type manager struct {
-	cfg       Config
-	mu        sync.RWMutex
-	policies  map[Platform]SessionPolicy
-	store     Store
-	rev       Revocation
+	cfg      Config
+	mu       sync.RWMutex
+	policies map[Platform]SessionPolicy
+	store    Store
+	rev      Revocation
 	// N-M2 修复：refreshMu 用于对同一 refreshHash 的并发刷新请求去重，
 	// 防止在"写新 RefreshRef → 删旧 RefreshRef"窗口期内旧 token 被二次消费。
-	// 注意：sync.Map 软锁仅在单进程内有效，多实例部署时无法跨进程去重，
-	// 需依赖 cache 层 RefreshRef 的"消费即删"语义作为最终保障。
+	// 注意：sync.Map 软锁仅在单进程内有效，多实例部署时还需依赖
+	// manager.acquireRefreshLock 的共享缓存租约锁与会话 hash 校验。
+	// 当前实现优先保证安全性，但仍不是严格分布式锁。
 	refreshMu sync.Map
 }
 
