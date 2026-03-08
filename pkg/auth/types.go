@@ -70,6 +70,7 @@ type IssueParams struct {
 type RevokeRequest struct {
 	JTI      string
 	UserID   string
+	UserType UserType
 	Platform Platform
 	DeviceID string
 }
@@ -119,6 +120,7 @@ type DeviceSession struct {
 // RefreshRef 为 refresh token hash 到会话的反查索引。
 type RefreshRef struct {
 	UserID   string   `json:"user_id"`
+	UserType UserType `json:"user_type"`
 	Platform Platform `json:"platform"`
 	DeviceID string   `json:"device_id"`
 }
@@ -126,9 +128,9 @@ type RefreshRef struct {
 // Store 是会话状态存储抽象。
 type Store interface {
 	SaveSession(ctx context.Context, session DeviceSession, policy SessionPolicy) ([]DeviceSession, error)
-	GetSession(ctx context.Context, userID string, platform Platform, deviceID string) (DeviceSession, error)
-	ListSessions(ctx context.Context, userID string, platform Platform) ([]DeviceSession, error)
-	DeleteSession(ctx context.Context, userID string, platform Platform, deviceID string, policy SessionPolicy) error
+	GetSession(ctx context.Context, userID string, userType UserType, platform Platform, deviceID string) (DeviceSession, error)
+	ListSessions(ctx context.Context, userID string, userType UserType, platform Platform) ([]DeviceSession, error)
+	DeleteSession(ctx context.Context, userID string, userType UserType, platform Platform, deviceID string, policy SessionPolicy) error
 
 	SetRefreshRef(ctx context.Context, refreshHash string, ref RefreshRef, ttl time.Duration) error
 	GetRefreshRef(ctx context.Context, refreshHash string) (RefreshRef, error)
@@ -141,8 +143,8 @@ type Store interface {
 type Revocation interface {
 	RevokeJTI(ctx context.Context, jti string, ttl time.Duration) error
 	IsJTIRevoked(ctx context.Context, jti string) (bool, error)
-	RevokeSession(ctx context.Context, userID string, platform Platform, deviceID string, ttl time.Duration) error
-	IsSessionRevoked(ctx context.Context, userID string, platform Platform, deviceID string) (bool, error)
+	RevokeSession(ctx context.Context, userID string, userType UserType, platform Platform, deviceID string, ttl time.Duration) error
+	IsSessionRevoked(ctx context.Context, userID string, userType UserType, platform Platform, deviceID string) (bool, error)
 }
 
 // Manager 是认证领域核心能力边界。
@@ -151,7 +153,7 @@ type Manager interface {
 	VerifyAccessToken(ctx context.Context, token string) (*Claims, error)
 	Refresh(ctx context.Context, refreshToken string) (TokenPair, error)
 	Revoke(ctx context.Context, req RevokeRequest) error
-	ListSessions(ctx context.Context, userID string, platform Platform) ([]DeviceSession, error)
+	ListSessions(ctx context.Context, userID string, userType UserType, platform Platform) ([]DeviceSession, error)
 
 	SetPolicy(platform Platform, policy SessionPolicy) error
 	SetPolicies(policies map[Platform]SessionPolicy) error

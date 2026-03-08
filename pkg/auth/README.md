@@ -67,6 +67,7 @@ func initAuth(c cache.Cache) auth.Manager {
 ```go
 pair, err := m.Issue(ctx, auth.IssueParams{
     UserID:    "user-123",
+    UserType:  auth.UserTypeMember,
     Platform:  auth.PlatformWeb,
     DeviceID:  "device-abc",   // 留空则自动生成 UUID
     Roles:     []string{"admin", "editor"},
@@ -128,6 +129,7 @@ if err != nil {
 // 方式一：按会话吊销（登出指定设备）
 err := m.Revoke(ctx, auth.RevokeRequest{
     UserID:   "user-123",
+    UserType: auth.UserTypeMember,
     Platform: auth.PlatformWeb,
     DeviceID: "device-abc",
 })
@@ -141,6 +143,7 @@ err := m.Revoke(ctx, auth.RevokeRequest{
 err := m.Revoke(ctx, auth.RevokeRequest{
     JTI:      claims.ID,
     UserID:   "user-123",
+    UserType: auth.UserTypeMember,
     Platform: auth.PlatformWeb,
     DeviceID: "device-abc",
 })
@@ -149,7 +152,7 @@ err := m.Revoke(ctx, auth.RevokeRequest{
 ### 7. 查询会话列表
 
 ```go
-sessions, err := m.ListSessions(ctx, "user-123", auth.PlatformWeb)
+sessions, err := m.ListSessions(ctx, "user-123", auth.UserTypeMember, auth.PlatformWeb)
 for _, s := range sessions {
     fmt.Printf("设备: %s  签发: %s  最近刷新: %s\n",
         s.DeviceID, s.IssuedAt, s.LastRefreshAt)
@@ -194,7 +197,7 @@ err := m.SetPolicies(map[auth.Platform]auth.SessionPolicy{
 | `VerifyAccessToken(ctx, token) (*Claims, error)` | 校验 Access Token，返回解析后的 Claims |
 | `Refresh(ctx, refreshToken) (TokenPair, error)` | 使用 Refresh Token 换取新 TokenPair（Rotation） |
 | `Revoke(ctx, RevokeRequest) error` | 吊销 JTI 或会话 |
-| `ListSessions(ctx, userID, platform) ([]DeviceSession, error)` | 列出指定用户在指定平台的活跃会话 |
+| `ListSessions(ctx, userID, userType, platform) ([]DeviceSession, error)` | 列出指定用户类型在指定平台的活跃会话 |
 | `SetPolicy(platform, SessionPolicy) error` | 热更新单个平台策略 |
 | `SetPolicies(map[Platform]SessionPolicy) error` | 批量替换所有平台策略 |
 | `Policy(platform) (SessionPolicy, bool)` | 查询指定平台当前策略 |
@@ -253,7 +256,7 @@ err := m.SetPolicies(map[auth.Platform]auth.SessionPolicy{
 | `ErrMissingCache` | Config.Cache 为 nil |
 | `ErrInvalidPolicy` | TokenTTL ≤ 0 或 RefreshTTL ≤ TokenTTL |
 | `ErrPolicyNotFound` | 平台未配置策略 |
-| `ErrInvalidIssueParams` | UserID/Platform 为空，或字段超长 |
+| `ErrInvalidIssueParams` | UserID/Platform 为空、UserType 非法，或字段超长 |
 | `ErrTokenInvalid` | JWT 格式错误、签名非法、算法不匹配、UserID/Subject 不一致 |
 | `ErrTokenExpired` | Access Token 已过期 |
 | `ErrTokenRevoked` | Token 或会话已被吊销 |
@@ -268,11 +271,11 @@ err := m.SetPolicies(map[auth.Platform]auth.SessionPolicy{
 所有 key 均通过 `url.PathEscape` 对 `userID`、`platform`、`deviceID` 转义，防止含 `:` 的值导致歧义：
 
 ```
-auth:session:{enc(userID)}:{enc(platform)}:{enc(deviceID)}   → DeviceSession JSON
-auth:device_list:{enc(userID)}:{enc(platform)}               → []string（设备 ID 列表）JSON
+auth:session:{enc(userType)}:{enc(userID)}:{enc(platform)}:{enc(deviceID)} → DeviceSession JSON
+auth:device_list:{enc(userType)}:{enc(userID)}:{enc(platform)}              → []string（设备 ID 列表）JSON
 auth:refresh_ref:{hash}                                      → RefreshRef JSON
 auth:revoke:jti:{jti}                                        → "1"（Access Token 黑名单）
-auth:revoke:session:{enc(userID)}:{enc(platform)}:{enc(did)} → "1"（会话级吊销）
+auth:revoke:session:{enc(userType)}:{enc(userID)}:{enc(platform)}:{enc(did)} → "1"（会话级吊销）
 ```
 
 ---

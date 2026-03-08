@@ -11,7 +11,7 @@ import (
 // 吊销 key 格式：
 //
 //	auth:revoke:jti:{jti}                         → "1"（Access Token 黑名单）
-//	auth:revoke:session:{userID}:{platform}:{did} → "1"（会话级吊销）
+//	auth:revoke:session:{userType}:{userID}:{platform}:{did} → "1"（会话级吊销）
 
 const (
 	keyPrefixRevokeJTI     = "auth:revoke:jti:"
@@ -47,8 +47,8 @@ func (r *cacheRevocation) IsJTIRevoked(ctx context.Context, jti string) (bool, e
 }
 
 // RevokeSession 按会话粒度吊销，TTL 与 Access Token 有效期对齐。
-func (r *cacheRevocation) RevokeSession(ctx context.Context, userID string, platform Platform, deviceID string, ttl time.Duration) error {
-	key := fmt.Sprintf("%s%s:%s:%s", keyPrefixRevokeSession, enc(userID), enc(string(platform)), enc(deviceID))
+func (r *cacheRevocation) RevokeSession(ctx context.Context, userID string, userType UserType, platform Platform, deviceID string, ttl time.Duration) error {
+	key := fmt.Sprintf("%s%s:%s:%s:%s", keyPrefixRevokeSession, enc(string(userType)), enc(userID), enc(string(platform)), enc(deviceID))
 	if err := r.c.Set(ctx, key, []byte("1"), ttl); err != nil {
 		return fmt.Errorf("auth.RevokeSession: %w", err)
 	}
@@ -60,8 +60,8 @@ func (r *cacheRevocation) RevokeSession(ctx context.Context, userID string, plat
 // N-L1 修复：cache.Cache.Exists 语义为 key 不存在时返回 (false, nil)，
 // 不会返回 ErrCacheNotFound，原有的特殊处理逻辑会掩盖真实错误导致已吊销 token 通过校验。
 // 现改为：任何 err != nil 均向上传播，由调用方决策。
-func (r *cacheRevocation) IsSessionRevoked(ctx context.Context, userID string, platform Platform, deviceID string) (bool, error) {
-	key := fmt.Sprintf("%s%s:%s:%s", keyPrefixRevokeSession, enc(userID), enc(string(platform)), enc(deviceID))
+func (r *cacheRevocation) IsSessionRevoked(ctx context.Context, userID string, userType UserType, platform Platform, deviceID string) (bool, error) {
+	key := fmt.Sprintf("%s%s:%s:%s:%s", keyPrefixRevokeSession, enc(string(userType)), enc(userID), enc(string(platform)), enc(deviceID))
 	ok, err := r.c.Exists(ctx, key)
 	if err != nil {
 		return false, fmt.Errorf("auth.IsSessionRevoked: %w", err)

@@ -194,6 +194,7 @@ func (m *manager) Issue(ctx context.Context, params IssueParams) (TokenPair, err
 
 	ref := RefreshRef{
 		UserID:   params.UserID,
+		UserType: params.UserType,
 		Platform: params.Platform,
 		DeviceID: deviceID,
 	}
@@ -213,7 +214,7 @@ func (m *manager) Issue(ctx context.Context, params IssueParams) (TokenPair, err
 
 	for _, k := range kicked {
 		ttl := m.accessTokenTTL(now, k.LastAccessExpiry, sp.TokenTTL)
-		_ = m.rev.RevokeSession(ctx, k.UserID, k.Platform, k.DeviceID, ttl)
+		_ = m.rev.RevokeSession(ctx, k.UserID, k.UserType, k.Platform, k.DeviceID, ttl)
 		if k.RefreshTokenHash != "" {
 			_ = m.store.DeleteRefreshRef(ctx, k.RefreshTokenHash)
 		}
@@ -268,7 +269,7 @@ func (m *manager) VerifyAccessToken(ctx context.Context, token string) (*Claims,
 		return nil, ErrTokenRevoked
 	}
 
-	sessRevoked, err := m.rev.IsSessionRevoked(ctx, claims.UserID, claims.Platform, claims.DeviceID)
+	sessRevoked, err := m.rev.IsSessionRevoked(ctx, claims.UserID, claims.UserType, claims.Platform, claims.DeviceID)
 	if err != nil {
 		return nil, fmt.Errorf("auth.VerifyAccessToken IsSessionRevoked: %w", err)
 	}
@@ -322,7 +323,7 @@ func (m *manager) Refresh(ctx context.Context, refreshToken string) (TokenPair, 
 		return TokenPair{}, ErrRefreshDisabled
 	}
 
-	sessRevoked, err := m.rev.IsSessionRevoked(ctx, ref.UserID, ref.Platform, ref.DeviceID)
+	sessRevoked, err := m.rev.IsSessionRevoked(ctx, ref.UserID, ref.UserType, ref.Platform, ref.DeviceID)
 	if err != nil {
 		return TokenPair{}, fmt.Errorf("auth.Refresh IsSessionRevoked: %w", err)
 	}
@@ -330,7 +331,7 @@ func (m *manager) Refresh(ctx context.Context, refreshToken string) (TokenPair, 
 		return TokenPair{}, ErrTokenRevoked
 	}
 
-	sess, err := m.store.GetSession(ctx, ref.UserID, ref.Platform, ref.DeviceID)
+	sess, err := m.store.GetSession(ctx, ref.UserID, ref.UserType, ref.Platform, ref.DeviceID)
 	if err != nil {
 		return TokenPair{}, fmt.Errorf("auth.Refresh GetSession: %w", err)
 	}
@@ -371,6 +372,7 @@ func (m *manager) Refresh(ctx context.Context, refreshToken string) (TokenPair, 
 
 	newRef := RefreshRef{
 		UserID:   ref.UserID,
+		UserType: ref.UserType,
 		Platform: ref.Platform,
 		DeviceID: ref.DeviceID,
 	}
@@ -435,14 +437,14 @@ func (m *manager) Revoke(ctx context.Context, req RevokeRequest) error {
 		}
 	}
 
-	if req.UserID != "" && req.Platform != "" && req.DeviceID != "" {
+	if req.UserID != "" && req.UserType != "" && req.Platform != "" && req.DeviceID != "" {
 		sp, err := m.policy(req.Platform)
 		if err != nil {
 			return err
 		}
 
 		revokeTTL := sp.TokenTTL
-		sess, getErr := m.store.GetSession(ctx, req.UserID, req.Platform, req.DeviceID)
+		sess, getErr := m.store.GetSession(ctx, req.UserID, req.UserType, req.Platform, req.DeviceID)
 		if getErr == nil && sess.RefreshTokenHash != "" {
 			revokeTTL = m.accessTokenTTL(time.Now().UTC(), sess.LastAccessExpiry, sp.TokenTTL)
 			// M-3 修复：DeleteRefreshRef 失败不中断吊销流程（会话吊销标记为主要防线），
@@ -450,14 +452,14 @@ func (m *manager) Revoke(ctx context.Context, req RevokeRequest) error {
 			_ = m.store.DeleteRefreshRef(ctx, sess.RefreshTokenHash)
 		}
 
-		if err := m.store.DeleteSession(ctx, req.UserID, req.Platform, req.DeviceID, sp); err != nil {
+		if err := m.store.DeleteSession(ctx, req.UserID, req.UserType, req.Platform, req.DeviceID, sp); err != nil {
 			if !errors.Is(err, cache.ErrCacheNotFound) && !errors.Is(err, ErrTokenNotFound) {
 				return fmt.Errorf("auth.Revoke DeleteSession: %w", err)
 			}
 		}
 
 		// L-4 修复：优先使用会话中记录的 AccessToken 剩余寿命，避免策略热更新后吊销提前失效。
-		if err := m.rev.RevokeSession(ctx, req.UserID, req.Platform, req.DeviceID, revokeTTL); err != nil {
+		if err := m.rev.RevokeSession(ctx, req.UserID, req.UserType, req.Platform, req.DeviceID, revokeTTL); err != nil {
 			return fmt.Errorf("auth.Revoke RevokeSession: %w", err)
 		}
 	}
@@ -467,8 +469,8 @@ func (m *manager) Revoke(ctx context.Context, req RevokeRequest) error {
 
 // ─── ListSessions ───────────────────────────────────────────────────────────
 
-func (m *manager) ListSessions(ctx context.Context, userID string, platform Platform) ([]DeviceSession, error) {
-	return m.store.ListSessions(ctx, userID, platform)
+func (m *manager) ListSessions(ctx context.Context, userID string, userType UserType, platform Platform) ([]DeviceSession, error) {
+	return m.store.ListSessions(ctx, userID, userType, platform)
 }
 
 // ─── 内部辅助 ─────────────────────────────────────────────────────────────

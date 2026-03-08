@@ -14,11 +14,11 @@ import (
 
 // key 格式约定（前缀隔离，避免与其他业务 key 冲突）：
 //
-//	auth:session:{enc(userID)}:{enc(platform)}:{enc(deviceID)}   → DeviceSession（JSON）
-//	auth:device_list:{enc(userID)}:{enc(platform)}               → []string（deviceID 列表，JSON）
+//	auth:session:{enc(userType)}:{enc(userID)}:{enc(platform)}:{enc(deviceID)} → DeviceSession（JSON）
+//	auth:device_list:{enc(userType)}:{enc(userID)}:{enc(platform)}              → []string（deviceID 列表，JSON）
 //	auth:refresh_ref:{hash}                                      → RefreshRef（JSON）
 //
-// N-H1 修复：userID、platform 与 deviceID 经 url.PathEscape 转义后再拼接，
+// N-H1 修复：userType、userID、platform 与 deviceID 经 url.PathEscape 转义后再拼接，
 // 防止字段值中含 `:` 导致 key 解析歧义和会话键冲突。
 
 const (
@@ -49,12 +49,12 @@ func enc(s string) string {
 	return url.PathEscape(s)
 }
 
-func sessionKey(userID string, platform Platform, deviceID string) string {
-	return fmt.Sprintf("%s%s:%s:%s", keyPrefixSession, enc(userID), enc(string(platform)), enc(deviceID))
+func sessionKey(userType UserType, userID string, platform Platform, deviceID string) string {
+	return fmt.Sprintf("%s%s:%s:%s:%s", keyPrefixSession, enc(string(userType)), enc(userID), enc(string(platform)), enc(deviceID))
 }
 
-func deviceListKey(userID string, platform Platform) string {
-	return fmt.Sprintf("%s%s:%s", keyPrefixDeviceList, enc(userID), enc(string(platform)))
+func deviceListKey(userType UserType, userID string, platform Platform) string {
+	return fmt.Sprintf("%s%s:%s:%s", keyPrefixDeviceList, enc(string(userType)), enc(userID), enc(string(platform)))
 }
 
 func refreshRefKey(hash string) string {
@@ -75,12 +75,12 @@ func (s *cacheStore) SaveSession(ctx context.Context, session DeviceSession, pol
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	originalDevices, err := s.loadDeviceList(ctx, session.UserID, session.Platform)
+	originalDevices, err := s.loadDeviceList(ctx, session.UserID, session.UserType, session.Platform)
 	if err != nil {
 		return nil, err
 	}
 
-	currentSnapshot, err := s.snapshotSessionNoLock(ctx, session.UserID, session.Platform, session.DeviceID)
+	currentSnapshot, err := s.snapshotSessionNoLock(ctx, session.UserID, session.UserType, session.Platform, session.DeviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +96,7 @@ func (s *cacheStore) SaveSession(ctx context.Context, session DeviceSession, pol
 		excess := len(devices) - policy.MaxDevices + 1
 		for i := 0; i < excess; i++ {
 			old := devices[i]
-			snapshot, snapshotErr := s.snapshotSessionNoLock(ctx, session.UserID, session.Platform, old)
+			snapshot, snapshotErr := s.snapshotSessionNoLock(ctx, session.UserID, session.UserType, session.Platform, old)
 			if snapshotErr != nil {
 				return nil, snapshotErr
 			}
@@ -116,13 +116,13 @@ func (s *cacheStore) SaveSession(ctx context.Context, session DeviceSession, pol
 	if err != nil {
 		return nil, fmt.Errorf("auth.SaveSession marshal: %w", err)
 	}
-	if err := s.c.Set(ctx, sessionKey(session.UserID, session.Platform, session.DeviceID), data, policy.RefreshTTL); err != nil {
+	if err := s.c.Set(ctx, sessionKey(session.UserType, session.UserID, session.Platform, session.DeviceID), data, policy.RefreshTTL); err != nil {
 		return nil, fmt.Errorf("auth.SaveSession set: %w", err)
 	}
 
 	// 6. 持久化设备列表，TTL = RefreshTTL + 1h 缓冲。
 	listTTL := policy.RefreshTTL + time.Hour
-	if err := s.saveDeviceList(ctx, session.UserID, session.Platform, devices, listTTL); err != nil {
+	if err := s.saveDeviceList(ctx, session.UserID, session.UserType, session.Platform, devices, listTTL); err != nil {
 		if rollbackErr := s.rollbackSaveSessionNoLock(ctx, session, currentSnapshot, kickedSnapshots, originalDevices, listTTL); rollbackErr != nil {
 			return nil, fmt.Errorf("auth.SaveSession saveDeviceList: %w; rollback: %v", err, rollbackErr)
 		}
@@ -130,7 +130,7 @@ func (s *cacheStore) SaveSession(ctx context.Context, session DeviceSession, pol
 	}
 
 	for _, snapshot := range kickedSnapshots {
-		if err := s.c.Delete(ctx, sessionKey(snapshot.session.UserID, snapshot.session.Platform, snapshot.session.DeviceID)); err != nil && !errors.Is(err, cache.ErrCacheNotFound) {
+		if err := s.c.Delete(ctx, sessionKey(snapshot.session.UserType, snapshot.session.UserID, snapshot.session.Platform, snapshot.session.DeviceID)); err != nil && !errors.Is(err, cache.ErrCacheNotFound) {
 			if rollbackErr := s.rollbackSaveSessionNoLock(ctx, session, currentSnapshot, kickedSnapshots, originalDevices, listTTL); rollbackErr != nil {
 				return nil, fmt.Errorf("auth.SaveSession delete kicked session: %w; rollback: %v", err, rollbackErr)
 			}
@@ -142,14 +142,14 @@ func (s *cacheStore) SaveSession(ctx context.Context, session DeviceSession, pol
 }
 
 // GetSession 读取单个会话，key 不存在时返回 ErrTokenNotFound。
-func (s *cacheStore) GetSession(ctx context.Context, userID string, platform Platform, deviceID string) (DeviceSession, error) {
-	return s.getSessionNoLock(ctx, userID, platform, deviceID)
+func (s *cacheStore) GetSession(ctx context.Context, userID string, userType UserType, platform Platform, deviceID string) (DeviceSession, error) {
+	return s.getSessionNoLock(ctx, userID, userType, platform, deviceID)
 }
 
 // getSessionNoLock 不加锁读取单个会话，供已持有锁的调用方使用。
-func (s *cacheStore) getSessionNoLock(ctx context.Context, userID string, platform Platform, deviceID string) (DeviceSession, error) {
+func (s *cacheStore) getSessionNoLock(ctx context.Context, userID string, userType UserType, platform Platform, deviceID string) (DeviceSession, error) {
 	var raw []byte
-	if err := s.c.Get(ctx, sessionKey(userID, platform, deviceID), &raw); err != nil {
+	if err := s.c.Get(ctx, sessionKey(userType, userID, platform, deviceID), &raw); err != nil {
 		if errors.Is(err, cache.ErrCacheNotFound) {
 			return DeviceSession{}, ErrTokenNotFound
 		}
@@ -163,17 +163,17 @@ func (s *cacheStore) getSessionNoLock(ctx context.Context, userID string, platfo
 }
 
 // ListSessions 返回某用户在指定平台上所有活跃会话。
-func (s *cacheStore) ListSessions(ctx context.Context, userID string, platform Platform) ([]DeviceSession, error) {
+func (s *cacheStore) ListSessions(ctx context.Context, userID string, userType UserType, platform Platform) ([]DeviceSession, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	devices, err := s.loadDeviceList(ctx, userID, platform)
+	devices, err := s.loadDeviceList(ctx, userID, userType, platform)
 	if err != nil {
 		return nil, err
 	}
 	sessions := make([]DeviceSession, 0, len(devices))
 	for _, did := range devices {
-		sess, err := s.getSessionNoLock(ctx, userID, platform, did)
+		sess, err := s.getSessionNoLock(ctx, userID, userType, platform, did)
 		if err != nil {
 			continue // 会话已过期，跳过。
 		}
@@ -183,29 +183,29 @@ func (s *cacheStore) ListSessions(ctx context.Context, userID string, platform P
 }
 
 // DeleteSession 删除单个会话并从设备列表中移除。
-func (s *cacheStore) DeleteSession(ctx context.Context, userID string, platform Platform, deviceID string, policy SessionPolicy) error {
+func (s *cacheStore) DeleteSession(ctx context.Context, userID string, userType UserType, platform Platform, deviceID string, policy SessionPolicy) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	// 删除会话 key。
-	if err := s.c.Delete(ctx, sessionKey(userID, platform, deviceID)); err != nil {
+	if err := s.c.Delete(ctx, sessionKey(userType, userID, platform, deviceID)); err != nil {
 		// M-1 修复：key 已自然过期时 Delete 返回 ErrCacheNotFound，视为成功。
 		if !errors.Is(err, cache.ErrCacheNotFound) {
 			return fmt.Errorf("auth.DeleteSession: %w", err)
 		}
 	}
 	// 从设备列表移除。
-	devices, err := s.loadDeviceList(ctx, userID, platform)
+	devices, err := s.loadDeviceList(ctx, userID, userType, platform)
 	if err != nil {
 		return err
 	}
 	devices = removeDevice(devices, deviceID)
 	if len(devices) == 0 {
-		_ = s.c.Delete(ctx, deviceListKey(userID, platform))
+		_ = s.c.Delete(ctx, deviceListKey(userType, userID, platform))
 		return nil
 	}
 	listTTL := policy.RefreshTTL + time.Hour
-	return s.saveDeviceList(ctx, userID, platform, devices, listTTL)
+	return s.saveDeviceList(ctx, userID, userType, platform, devices, listTTL)
 }
 
 // SetRefreshRef 建立 refreshHash → RefreshRef 索引。
@@ -241,9 +241,9 @@ func (s *cacheStore) DeleteRefreshRef(ctx context.Context, refreshHash string) e
 
 // ─── 内部辅助 ──────────────────────────────────────────────────────────────
 
-func (s *cacheStore) loadDeviceList(ctx context.Context, userID string, platform Platform) ([]string, error) {
+func (s *cacheStore) loadDeviceList(ctx context.Context, userID string, userType UserType, platform Platform) ([]string, error) {
 	var raw []byte
-	err := s.c.Get(ctx, deviceListKey(userID, platform), &raw)
+	err := s.c.Get(ctx, deviceListKey(userType, userID, platform), &raw)
 	if err != nil {
 		if errors.Is(err, cache.ErrCacheNotFound) {
 			return []string{}, nil
@@ -257,16 +257,16 @@ func (s *cacheStore) loadDeviceList(ctx context.Context, userID string, platform
 	return list, nil
 }
 
-func (s *cacheStore) saveDeviceList(ctx context.Context, userID string, platform Platform, devices []string, ttl time.Duration) error {
+func (s *cacheStore) saveDeviceList(ctx context.Context, userID string, userType UserType, platform Platform, devices []string, ttl time.Duration) error {
 	data, err := json.Marshal(devices)
 	if err != nil {
 		return fmt.Errorf("auth.saveDeviceList marshal: %w", err)
 	}
-	return s.c.Set(ctx, deviceListKey(userID, platform), data, ttl)
+	return s.c.Set(ctx, deviceListKey(userType, userID, platform), data, ttl)
 }
 
-func (s *cacheStore) snapshotSessionNoLock(ctx context.Context, userID string, platform Platform, deviceID string) (sessionSnapshot, error) {
-	sess, err := s.getSessionNoLock(ctx, userID, platform, deviceID)
+func (s *cacheStore) snapshotSessionNoLock(ctx context.Context, userID string, userType UserType, platform Platform, deviceID string) (sessionSnapshot, error) {
+	sess, err := s.getSessionNoLock(ctx, userID, userType, platform, deviceID)
 	if err != nil {
 		if errors.Is(err, ErrTokenNotFound) {
 			return sessionSnapshot{}, nil
@@ -274,7 +274,7 @@ func (s *cacheStore) snapshotSessionNoLock(ctx context.Context, userID string, p
 		return sessionSnapshot{}, err
 	}
 
-	ttl, err := s.c.TTL(ctx, sessionKey(userID, platform, deviceID))
+	ttl, err := s.c.TTL(ctx, sessionKey(userType, userID, platform, deviceID))
 	if err != nil {
 		if errors.Is(err, cache.ErrCacheNotFound) || errors.Is(err, cache.ErrCacheExpired) {
 			return sessionSnapshot{}, nil
@@ -301,7 +301,7 @@ func (s *cacheStore) restoreSessionSnapshotNoLock(ctx context.Context, snapshot 
 	if err != nil {
 		return fmt.Errorf("auth.restoreSessionSnapshot marshal: %w", err)
 	}
-	if err := s.c.Set(ctx, sessionKey(snapshot.session.UserID, snapshot.session.Platform, snapshot.session.DeviceID), data, snapshot.ttl); err != nil {
+	if err := s.c.Set(ctx, sessionKey(snapshot.session.UserType, snapshot.session.UserID, snapshot.session.Platform, snapshot.session.DeviceID), data, snapshot.ttl); err != nil {
 		return fmt.Errorf("auth.restoreSessionSnapshot set: %w", err)
 	}
 	return nil
@@ -313,7 +313,7 @@ func (s *cacheStore) rollbackSaveSessionNoLock(ctx context.Context, session Devi
 	if currentSnapshot.found {
 		rollbackErr = errors.Join(rollbackErr, s.restoreSessionSnapshotNoLock(ctx, currentSnapshot))
 	} else {
-		if err := s.c.Delete(ctx, sessionKey(session.UserID, session.Platform, session.DeviceID)); err != nil && !errors.Is(err, cache.ErrCacheNotFound) {
+		if err := s.c.Delete(ctx, sessionKey(session.UserType, session.UserID, session.Platform, session.DeviceID)); err != nil && !errors.Is(err, cache.ErrCacheNotFound) {
 			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("auth.rollbackSaveSession delete current session: %w", err))
 		}
 	}
@@ -323,13 +323,13 @@ func (s *cacheStore) rollbackSaveSessionNoLock(ctx context.Context, session Devi
 	}
 
 	if len(originalDevices) == 0 {
-		if err := s.c.Delete(ctx, deviceListKey(session.UserID, session.Platform)); err != nil && !errors.Is(err, cache.ErrCacheNotFound) {
+		if err := s.c.Delete(ctx, deviceListKey(session.UserType, session.UserID, session.Platform)); err != nil && !errors.Is(err, cache.ErrCacheNotFound) {
 			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("auth.rollbackSaveSession delete device list: %w", err))
 		}
 		return rollbackErr
 	}
 
-	if err := s.saveDeviceList(ctx, session.UserID, session.Platform, originalDevices, listTTL); err != nil {
+	if err := s.saveDeviceList(ctx, session.UserID, session.UserType, session.Platform, originalDevices, listTTL); err != nil {
 		rollbackErr = errors.Join(rollbackErr, fmt.Errorf("auth.rollbackSaveSession restore device list: %w", err))
 	}
 
