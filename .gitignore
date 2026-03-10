@@ -1,0 +1,13 @@
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+
+# Go build/test artifacts
+bin/
+dist/
+coverage.out
+*.test
+.claude
+resources/config/config.yaml
