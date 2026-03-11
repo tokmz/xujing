@@ -11,3 +11,5 @@ coverage.out
 *.test
 .claude
 resources/config/config.yaml
+resources/logs/
+CLAUDE.md

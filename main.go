@@ -61,7 +61,7 @@ func registerRoutes(app *application.Application) {
 	})
 
 	// API 路由组
-	apiGroup := engine.Group("/api")
+	apiGroup := engine.Group("/api/v1")
 
 	// Admin 模块路由
 	adminGroup := apiGroup.Group("/admin")
